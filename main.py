@@ -13,6 +13,7 @@ The idea in one paragraph:
   Shuttle contracts (staff transport) and group hire (tourism, weddings,
   funerals, parties) need a price first, so customers send a QUOTE REQUEST.
   You price it yourself and move it through: new -> quoted -> accepted/declined.
+  Sending a price creates a secret link where the customer can accept or decline.
 
 Endpoints (* = operator only, needs the X-API-Key header):
   GET  /health                      "Am I alive?" + which version is running
@@ -26,6 +27,11 @@ Endpoints (* = operator only, needs the X-API-Key header):
 * GET  /quote-requests              operator sees requests (?status=new)
 * GET  /quote-requests/{id}         one request
 * POST /quote-requests/{id}/status  operator moves a request to its next status
+* POST /quote-requests/{id}/quote   operator sets the price and gets the accept link
+* POST /operator/quote-requests     operator logs a WhatsApp / phone / email enquiry
+  POST /public/quote                customer views a quote (needs the link's token)
+  POST /public/quote/respond        customer accepts or declines it
+  GET  /admin                       operator's dashboard (asks for the key)
 
 Where the data lives:
   DATABASE_URL environment variable. Not set -> local SQLite file shuttle.db.
@@ -41,13 +47,16 @@ import time
 import urllib.error
 import urllib.request
 from collections import defaultdict, deque
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta, timezone
+from pathlib import Path
 
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request, Security
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import (
+    Date,
     DateTime,
     Enum,
     ForeignKey,
@@ -78,6 +87,10 @@ ALLOWED_ORIGINS = [o.strip() for o in os.getenv("ALLOWED_ORIGINS", "").split(","
 
 # Where new quote requests are emailed (a Microsoft 365 mailbox). Empty = no email.
 NOTIFY_EMAIL = os.getenv("NOTIFY_EMAIL", "")
+
+# The page on the website where a customer accepts or declines a quote. The secret
+# token goes after "#", so it is never sent to (or logged by) the web server.
+QUOTE_PAGE_URL = os.getenv("QUOTE_PAGE_URL", "https://www.movenmeal.com/quote/")
 
 # South Africa is UTC+2 all year (no daylight saving), so a fixed offset is enough.
 SA_TIME = timezone(timedelta(hours=2), "SAST")
@@ -166,6 +179,13 @@ DATED_REQUEST_TYPES = {
     RequestType.airport_transfer,
     RequestType.private_hire,
 }
+
+
+class EnquirySource(str, enum.Enum):
+    website = "website"
+    whatsapp = "whatsapp"
+    phone = "phone"
+    email = "email"
 
 
 class QuoteStatus(str, enum.Enum):
@@ -258,6 +278,26 @@ class QuoteRequest(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime, default=lambda: datetime.now(UTC).replace(tzinfo=None)
     )
+
+    # Where the enquiry came from (see EnquirySource).
+    source: Mapped[str] = mapped_column(String(20), default="website", server_default="website")
+    # The price you sent, in whole rands. Empty until quoted.
+    amount: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Full-day hire only: what the price includes, and what going over costs.
+    full_day: Mapped[bool] = mapped_column(default=False, server_default=text("false"))
+    included_km: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    extra_km_rate: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    included_hours: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    extra_hour_rate: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    quote_note: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    valid_until: Mapped[date | None] = mapped_column(Date, nullable=True)
+    # The secret in the customer's accept link. A new one is made for every new
+    # price, so an old link can never accept a price you have since changed.
+    public_token: Mapped[str | None] = mapped_column(
+        String(64), nullable=True, unique=True, index=True
+    )
+    quoted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    responded_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
 # ---------------------------------------------------------------------------
@@ -359,6 +399,89 @@ class QuoteRequestOut(QuoteRequestFields):
 
 class QuoteStatusIn(BaseModel):
     status: QuoteStatus
+
+
+class OperatorQuoteOut(QuoteRequestOut):
+    """What YOU see: the request plus the price and the customer's accept link."""
+
+    source: EnquirySource
+    amount: int | None
+    full_day: bool
+    included_km: int | None
+    extra_km_rate: int | None
+    included_hours: int | None
+    extra_hour_rate: int | None
+    quote_note: str | None
+    valid_until: date | None
+    quoted_at: datetime | None
+    responded_at: datetime | None
+    accept_link: str | None = None
+
+
+class OperatorEnquiryIn(QuoteRequestFields):
+    """An enquiry you type in yourself. No consent box or past-date rule: you are
+    recording a conversation that already happened."""
+
+    source: EnquirySource = EnquirySource.whatsapp
+
+
+class PriceIn(BaseModel):
+    amount: int = Field(gt=0, le=10_000_000, examples=[3000])
+    full_day: bool = False
+    included_km: int | None = Field(default=None, gt=0, le=5000)
+    extra_km_rate: int | None = Field(default=None, ge=0, le=1000)
+    included_hours: int | None = Field(default=None, gt=0, le=24)
+    extra_hour_rate: int | None = Field(default=None, ge=0, le=10_000)
+    quote_note: str | None = Field(default=None, max_length=1000)
+    valid_days: int = Field(default=7, ge=1, le=90)
+    email_customer: bool = True
+
+    @model_validator(mode="after")
+    def check_full_day_terms(self):
+        terms = (self.included_km, self.extra_km_rate, self.included_hours, self.extra_hour_rate)
+        if self.full_day and any(value is None for value in terms):
+            raise ValueError(
+                "a full-day quote needs included_km, extra_km_rate, "
+                "included_hours and extra_hour_rate"
+            )
+        return self
+
+
+class TokenIn(BaseModel):
+    token: str = Field(min_length=20, max_length=64)
+
+
+class RespondIn(TokenIn):
+    decision: QuoteStatus
+
+    @model_validator(mode="after")
+    def only_accept_or_decline(self):
+        if self.decision not in (QuoteStatus.accepted, QuoteStatus.declined):
+            raise ValueError("decision must be accepted or declined")
+        return self
+
+
+class PublicQuoteOut(BaseModel):
+    """What the holder of the link sees. No phone number or email address."""
+
+    reference: str
+    first_name: str
+    service: str
+    pickup: str
+    dropoff: str
+    travel_date: datetime | None
+    return_trip: bool
+    passengers: int
+    amount: int
+    full_day: bool
+    included_km: int | None
+    extra_km_rate: int | None
+    included_hours: int | None
+    extra_hour_rate: int | None
+    quote_note: str | None
+    valid_until: date
+    status: QuoteStatus
+    expired: bool
 
 
 # ---------------------------------------------------------------------------
@@ -572,6 +695,33 @@ def quote_out(quote: QuoteRequest) -> QuoteRequestOut:
     return QuoteRequestOut.model_validate(quote, from_attributes=True)
 
 
+def operator_out(quote: QuoteRequest) -> OperatorQuoteOut:
+    result = OperatorQuoteOut.model_validate(quote, from_attributes=True)
+    if quote.public_token:
+        result.accept_link = f"{QUOTE_PAGE_URL}#{quote.public_token}"
+    return result
+
+
+def reference_number(quote_id: int) -> str:
+    return f"PMM-{quote_id:04d}"
+
+
+def utc_now() -> datetime:
+    return datetime.now(UTC).replace(tzinfo=None)
+
+
+def sa_today() -> date:
+    return datetime.now(SA_TIME).date()
+
+
+def is_expired(quote: QuoteRequest) -> bool:
+    """Too late to accept: the quote lapsed, or the travel date has gone by."""
+    today = sa_today()
+    if quote.valid_until and quote.valid_until < today:
+        return True
+    return bool(quote.travel_date and quote.travel_date.date() < today)
+
+
 # Rate limit: at most 5 quote requests per visitor (IP address) per 10 minutes.
 # Kept in memory, which is fine with one replica (max_replicas = 1).
 RATE_LIMIT, RATE_WINDOW_SECONDS = 5, 600
@@ -736,29 +886,29 @@ def create_quote_request(
     return result
 
 
-@app.get("/quote-requests", response_model=list[QuoteRequestOut], dependencies=OPERATOR_ONLY)
+@app.get("/quote-requests", response_model=list[OperatorQuoteOut], dependencies=OPERATOR_ONLY)
 def list_quote_requests(status: QuoteStatus | None = None):
     with Session(engine) as session:
         query = select(QuoteRequest).order_by(QuoteRequest.created_at)
         if status is not None:
             query = query.where(QuoteRequest.status == status)
-        return [quote_out(q) for q in session.scalars(query).all()]
+        return [operator_out(q) for q in session.scalars(query).all()]
 
 
 @app.get(
-    "/quote-requests/{quote_id}", response_model=QuoteRequestOut, dependencies=OPERATOR_ONLY
+    "/quote-requests/{quote_id}", response_model=OperatorQuoteOut, dependencies=OPERATOR_ONLY
 )
 def get_quote_request(quote_id: int):
     with Session(engine) as session:
         quote = session.get(QuoteRequest, quote_id)
         if quote is None:
             raise HTTPException(status_code=404, detail="Quote request not found")
-        return quote_out(quote)
+        return operator_out(quote)
 
 
 @app.post(
     "/quote-requests/{quote_id}/status",
-    response_model=QuoteRequestOut,
+    response_model=OperatorQuoteOut,
     dependencies=OPERATOR_ONLY,
 )
 def change_quote_status(
@@ -775,9 +925,198 @@ def change_quote_status(
                 f"to {change.status.value}",
             )
         quote.status = change.status
+        if change.status in (QuoteStatus.accepted, QuoteStatus.declined):
+            quote.responded_at = utc_now()
         session.flush()
-        result = quote_out(quote)
+        result = operator_out(quote)
     # Trip done: thank the customer and ask for a review (after the response is sent).
     if result.status == QuoteStatus.completed:
         background_tasks.add_task(send_review_request, result)
     return result
+
+
+# --- Pricing a request, and the customer's answer ----------------------------
+def price_rows(quote: PublicQuoteOut) -> list[tuple[str, str]]:
+    """The price and, for a full-day hire, what it includes."""
+    rows = [("Price", f"R{quote.amount:,}")]
+    if quote.full_day:
+        rows += [
+            ("Includes", f"Up to {quote.included_km} km and {quote.included_hours} hours"),
+            ("Extra distance", f"R{quote.extra_km_rate:,} per km over {quote.included_km} km"),
+            (
+                "Extra time",
+                f"R{quote.extra_hour_rate:,} per hour over {quote.included_hours} hours",
+            ),
+        ]
+    rows.append(("Note", quote.quote_note or ""))
+    rows.append(("Valid until", f"{quote.valid_until:%d %b %Y}"))
+    return rows
+
+
+def public_out(quote: QuoteRequest) -> PublicQuoteOut:
+    return PublicQuoteOut(
+        reference=reference_number(quote.id),
+        first_name=(quote.contact_name.split() or ["there"])[0],
+        service="a full-day hire" if quote.full_day else SERVICE_LABELS[quote.request_type],
+        pickup=quote.pickup,
+        dropoff=quote.dropoff,
+        travel_date=quote.travel_date,
+        return_trip=quote.return_trip,
+        passengers=quote.passengers,
+        amount=quote.amount,
+        full_day=quote.full_day,
+        included_km=quote.included_km,
+        extra_km_rate=quote.extra_km_rate,
+        included_hours=quote.included_hours,
+        extra_hour_rate=quote.extra_hour_rate,
+        quote_note=quote.quote_note,
+        valid_until=quote.valid_until,
+        status=quote.status,
+        expired=quote.status == QuoteStatus.quoted and is_expired(quote),
+    )
+
+
+def send_price_email(email: str, quote: PublicQuoteOut, link: str) -> None:
+    if not NOTIFY_EMAIL:
+        return
+    try:
+        send_mail(
+            email,
+            f"Your quote {quote.reference} - {emails.COMPANY}",
+            emails.customer_quote(
+                quote.first_name, quote.reference, quote.service, price_rows(quote), link
+            ),
+        )
+        log.info("Emailed quote %s to the customer", quote.reference)
+    except Exception as error:  # noqa: BLE001 - any email failure is logged, never raised
+        log.error("Could not email quote %s: %s", quote.reference, error)
+
+
+def send_answer_email(quote: OperatorQuoteOut) -> None:
+    """Tell you the moment a customer accepts or declines online."""
+    if not NOTIFY_EMAIL:
+        return
+    reference = reference_number(quote.id)
+    try:
+        send_mail(
+            NOTIFY_EMAIL,
+            f"Quote {reference} {quote.status.value.upper()} by {quote.contact_name}",
+            emails.sales_answer(
+                reference, quote.status.value, quote.contact_name, quote.phone, quote.amount
+            ),
+            reply_to=quote.email,
+        )
+    except Exception as error:  # noqa: BLE001 - any email failure is logged, never raised
+        log.error("Could not send the answer for quote %s: %s", reference, error)
+
+
+@app.post(
+    "/operator/quote-requests",
+    response_model=OperatorQuoteOut,
+    status_code=201,
+    dependencies=OPERATOR_ONLY,
+)
+def log_enquiry(enquiry: OperatorEnquiryIn):
+    with Session(engine) as session, session.begin():
+        quote = QuoteRequest(**enquiry.model_dump(exclude={"source"}), source=enquiry.source.value)
+        session.add(quote)
+        session.flush()
+        return operator_out(quote)
+
+
+@app.post(
+    "/quote-requests/{quote_id}/quote",
+    response_model=OperatorQuoteOut,
+    dependencies=OPERATOR_ONLY,
+)
+def price_quote(quote_id: int, price: PriceIn, background_tasks: BackgroundTasks):
+    with Session(engine) as session, session.begin():
+        quote = session.scalar(
+            select(QuoteRequest).where(QuoteRequest.id == quote_id).with_for_update()
+        )
+        if quote is None:
+            raise HTTPException(status_code=404, detail="Quote request not found")
+        if quote.status not in (QuoteStatus.new, QuoteStatus.quoted):
+            raise HTTPException(
+                status_code=409, detail=f"Cannot re-price a {quote.status.value} request"
+            )
+        quote.amount = price.amount
+        quote.full_day = price.full_day
+        # Km and hour limits only ever appear on a full-day hire.
+        for field in ("included_km", "extra_km_rate", "included_hours", "extra_hour_rate"):
+            setattr(quote, field, getattr(price, field) if price.full_day else None)
+        quote.quote_note = price.quote_note or None
+        quote.valid_until = sa_today() + timedelta(days=price.valid_days)
+        quote.public_token = secrets.token_urlsafe(32)
+        quote.quoted_at = utc_now()
+        quote.status = QuoteStatus.quoted
+        session.flush()
+        result = operator_out(quote)
+        customer_view = public_out(quote)
+    if price.email_customer and result.email:
+        background_tasks.add_task(send_price_email, result.email, customer_view, result.accept_link)
+    return result
+
+
+def find_by_token(session: Session, token: str, lock: bool = False) -> QuoteRequest:
+    query = select(QuoteRequest).where(QuoteRequest.public_token == token)
+    quote = session.scalar(query.with_for_update() if lock else query)
+    if quote is None:
+        raise HTTPException(status_code=404, detail="Quote not found")
+    return quote
+
+
+# The token travels in the request body, not the address, so it stays out of logs.
+@app.post("/public/quote", response_model=PublicQuoteOut)
+def view_quote(body: TokenIn):
+    with Session(engine) as session:
+        return public_out(find_by_token(session, body.token))
+
+
+@app.post("/public/quote/respond", response_model=PublicQuoteOut)
+def respond_to_quote(body: RespondIn, background_tasks: BackgroundTasks):
+    with Session(engine) as session, session.begin():
+        quote = find_by_token(session, body.token, lock=True)
+        if quote.status == body.decision:  # a double tap on the button
+            return public_out(quote)
+        if quote.status != QuoteStatus.quoted:
+            raise HTTPException(status_code=409, detail="This quote has already been answered")
+        if is_expired(quote):
+            raise HTTPException(status_code=409, detail="This quote has expired")
+        quote.status = body.decision
+        quote.responded_at = utc_now()
+        session.flush()
+        result = public_out(quote)
+        for_operator = operator_out(quote)
+    background_tasks.add_task(send_answer_email, for_operator)
+    return result
+
+
+# --- Operator dashboard ------------------------------------------------------
+# The page itself holds no data: it asks for your key and calls the API with it.
+STATIC = Path(__file__).parent / "static"
+ADMIN_HEADERS = {
+    "Cache-Control": "no-store",
+    "Content-Security-Policy": (
+        "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
+        "img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+    ),
+    "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff",
+    "X-Robots-Tag": "noindex",
+}
+
+
+@app.get("/admin", include_in_schema=False)
+def admin_page():
+    return FileResponse(STATIC / "admin.html", headers=ADMIN_HEADERS)
+
+
+@app.get("/admin/admin.js", include_in_schema=False)
+def admin_script():
+    return FileResponse(STATIC / "admin.js", media_type="text/javascript", headers=ADMIN_HEADERS)
+
+
+@app.get("/admin/admin.css", include_in_schema=False)
+def admin_style():
+    return FileResponse(STATIC / "admin.css", media_type="text/css", headers=ADMIN_HEADERS)

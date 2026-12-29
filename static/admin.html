@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Quotes dashboard - Phenyo Move &amp; Meal</title>
+<link rel="stylesheet" href="/admin/admin.css">
+</head>
+<body>
+<header>
+  <h1>Quotes dashboard</h1>
+  <div id="tools" hidden>
+    <button id="refresh" type="button">Refresh</button>
+    <button id="add" type="button" class="primary">Add enquiry</button>
+    <button id="signout" type="button">Sign out</button>
+  </div>
+</header>
+
+<main>
+  <form id="login" class="panel">
+    <label for="key">Operator key</label>
+    <input id="key" type="password" autocomplete="current-password" required>
+    <button type="submit" class="primary">Sign in</button>
+  </form>
+
+  <p id="message" role="status"></p>
+  <nav id="filters" hidden></nav>
+  <div id="form-area"></div>
+  <section id="list"></section>
+</main>
+<script src="/admin/admin.js"></script>
+</body>
+</html>
