@@ -183,8 +183,8 @@ def sales_notification(
       {button("WhatsApp customer", whatsapp, "#25D366")}
     </p>
     <p style="margin:0;color:{MUTED};font-size:13px">Pressing Reply writes straight to the
-    customer (when they gave an email address). Once you've sent the price, mark request
-    #{reference} as quoted in /docs.</p>
+    customer (when they gave an email address). Send the price from your quotes
+    dashboard (/admin) so they can accept it online.</p>
     """
     return layout(
         f"New request #{reference}: {service} for {contact_name}", content, signature=False
@@ -211,3 +211,30 @@ def review_request(first_name: str, reference: int, service: str) -> str:
     return layout(
         "How was your trip? Tell us in one minute - it helps others find us.", content
     )
+
+
+def customer_quote(
+    first_name: str, reference: str, service: str, rows: list[tuple[str, str]], link: str
+) -> str:
+    content = f"""
+    <h1 style="margin:0 0 6px;font-size:22px;color:{DARK}">Your quote is ready</h1>
+    <p style="margin:0 0 16px;color:{MUTED};font-size:14px">Quote {reference}</p>
+    <p style="margin:0 0 12px">Hi {escape(first_name)},</p>
+    <p style="margin:0 0 12px">Here is our price for <strong>{escape(service)}</strong>.</p>
+    {details_table(rows)}
+    <p style="margin:0 0 24px">{button("View and accept your quote", link)}</p>
+    <p style="margin:0">Questions? Simply reply to this email or message us on WhatsApp.</p>
+    """
+    return layout(f"Your quote {reference} is ready to accept.", content)
+
+
+def sales_answer(
+    reference: str, decision: str, contact_name: str, phone: str, amount: int
+) -> str:
+    content = f"""
+    <h1 style="margin:0 0 6px;font-size:22px;color:{DARK}">Quote {reference} {escape(decision)}</h1>
+    <p style="margin:0 0 12px"><strong>{escape(contact_name)}</strong> {escape(decision)}
+    your quote of R{amount:,} online.</p>
+    <p style="margin:0 0 24px">{button("Call " + phone, "tel:" + phone)}</p>
+    """
+    return layout(f"{contact_name} {decision} quote {reference}", content, signature=False)

@@ -503,3 +503,137 @@ def test_review_email_contains_the_google_review_link():
     import emails
 
     assert emails.REVIEW_URL in emails.review_request("Lerato", 3, "an airport transfer")
+
+
+# --- Pricing and online acceptance ------------------------------------------
+
+ENQUIRY = {
+    "source": "whatsapp",
+    "request_type": "private_hire",
+    "contact_name": "Naledi S",
+    "phone": "0821234567",
+    "email": "naledi@example.com",
+    "pickup": "Cosmo City",
+    "dropoff": "Around Johannesburg",
+    "passengers": 6,
+}
+FULL_DAY_PRICE = {
+    "amount": 3000,
+    "full_day": True,
+    "included_km": 150,
+    "extra_km_rate": 15,
+    "included_hours": 10,
+    "extra_hour_rate": 250,
+}
+
+
+def priced(client, **price):
+    """Logs one enquiry, prices it, and returns (operator view, secret token)."""
+    enquiry_id = client.post("/operator/quote-requests", json=ENQUIRY).json()["id"]
+    body = client.post(f"/quote-requests/{enquiry_id}/quote", json=price or {"amount": 1550})
+    quote = body.json()
+    return quote, quote["accept_link"].split("#")[1]
+
+
+def test_logging_and_pricing_need_the_operator_key(client, public):
+    assert public.post("/operator/quote-requests", json=ENQUIRY).status_code == 401
+    assert public.post("/quote-requests/1/quote", json={"amount": 100}).status_code == 401
+
+
+def test_pricing_moves_to_quoted_and_returns_a_link(client):
+    quote, token = priced(client)
+    assert quote["status"] == "quoted"
+    assert quote["source"] == "whatsapp"
+    assert quote["amount"] == 1550
+    assert quote["accept_link"].startswith("https://www.movenmeal.com/quote/#")
+    assert len(token) >= 40
+
+
+def test_full_day_quote_shows_its_limits_to_the_customer(client, public):
+    _, token = priced(client, **FULL_DAY_PRICE)
+    seen = public.post("/public/quote", json={"token": token}).json()
+    assert seen["service"] == "a full-day hire"
+    assert (seen["included_km"], seen["extra_km_rate"]) == (150, 15)
+    assert "phone" not in seen and "email" not in seen
+
+
+def test_ordinary_quote_has_no_km_limit(client, public):
+    _, token = priced(client, **{**FULL_DAY_PRICE, "full_day": False})
+    seen = public.post("/public/quote", json={"token": token}).json()
+    assert seen["included_km"] is None and seen["extra_hour_rate"] is None
+
+
+def test_full_day_quote_needs_all_its_limits(client):
+    enquiry_id = client.post("/operator/quote-requests", json=ENQUIRY).json()["id"]
+    response = client.post(
+        f"/quote-requests/{enquiry_id}/quote", json={"amount": 3000, "full_day": True}
+    )
+    assert response.status_code == 422
+
+
+@pytest.mark.parametrize("decision", ["accepted", "declined"])
+def test_customer_answer_updates_your_side(client, public, decision):
+    quote, token = priced(client)
+    body = {"token": token, "decision": decision}
+    assert public.post("/public/quote/respond", json=body).json()["status"] == decision
+    assert public.post("/public/quote/respond", json=body).status_code == 200  # double tap
+    mine = client.get(f"/quote-requests/{quote['id']}").json()
+    assert mine["status"] == decision and mine["responded_at"]
+
+
+def test_answer_cannot_be_changed_online(client, public):
+    _, token = priced(client)
+    public.post("/public/quote/respond", json={"token": token, "decision": "declined"})
+    response = public.post("/public/quote/respond", json={"token": token, "decision": "accepted"})
+    assert response.status_code == 409
+
+
+def test_customer_cannot_set_other_statuses(client, public):
+    _, token = priced(client)
+    response = public.post("/public/quote/respond", json={"token": token, "decision": "completed"})
+    assert response.status_code == 422
+
+
+def test_wrong_token_is_not_found(public):
+    assert public.post("/public/quote", json={"token": "x" * 43}).status_code == 404
+
+
+def test_new_price_kills_the_old_link(client, public):
+    quote, old = priced(client)
+    client.post(f"/quote-requests/{quote['id']}/quote", json={"amount": 1800})
+    assert public.post("/public/quote", json={"token": old}).status_code == 404
+
+
+def test_expired_quote_cannot_be_accepted(client, public, monkeypatch):
+    _, token = priced(client)
+    later = main.sa_today() + main.timedelta(days=8)
+    monkeypatch.setattr(main, "sa_today", lambda: later)
+    assert public.post("/public/quote", json={"token": token}).json()["expired"] is True
+    response = public.post("/public/quote/respond", json={"token": token, "decision": "accepted"})
+    assert response.status_code == 409
+
+
+def test_answered_request_cannot_be_repriced(client, public):
+    quote, token = priced(client)
+    public.post("/public/quote/respond", json={"token": token, "decision": "accepted"})
+    response = client.post(f"/quote-requests/{quote['id']}/quote", json={"amount": 9999})
+    assert response.status_code == 409
+
+
+def test_emails_go_to_the_customer_and_back_to_you(client, public, monkeypatch):
+    sent = []
+    monkeypatch.setattr(main, "NOTIFY_EMAIL", "sales@example.com")
+    monkeypatch.setattr(main, "send_mail", lambda to, subject, html, reply_to=None: sent.append(
+        (to, subject, html)))
+    _, token = priced(client, **FULL_DAY_PRICE)
+    public.post("/public/quote/respond", json={"token": token, "decision": "accepted"})
+    assert [to for to, _, _ in sent] == ["naledi@example.com", "sales@example.com"]
+    assert token in sent[0][2] and "per km over 150 km" in sent[0][2]
+    assert "ACCEPTED" in sent[1][1]
+
+
+def test_dashboard_page_is_served_without_data(public):
+    page = public.get("/admin")
+    assert page.status_code == 200 and page.headers["cache-control"] == "no-store"
+    assert public.get("/admin/admin.js").status_code == 200
+    assert public.get("/admin/admin.css").status_code == 200
