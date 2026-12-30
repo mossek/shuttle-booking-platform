@@ -15,6 +15,12 @@ const $ = (id) => document.getElementById(id);
 let quotes = [];
 let filter = "new";
 
+// A mouse wheel over a focused number box silently counts it up or down (5 passengers
+// becomes 1 while scrolling the page), so let go of the box as soon as the wheel moves.
+document.addEventListener("wheel", (event) => {
+  if (event.target.type === "number") event.target.blur();
+}, { passive: true });
+
 function el(tag, attrs = {}, ...children) {
   const node = document.createElement(tag);
   for (const [name, value] of Object.entries(attrs)) {
@@ -210,7 +216,8 @@ function priceForm(q) {
     fullDay, terms,
     el("div", { class: "grid" },
       field("Price (R)", "amount", { type: "number", min: 1, step: 1, required: true, value: q.amount }),
-      field("Valid for (days)", "valid_days", { type: "number", min: 1, max: 90, value: 7 })),
+      field("Valid for (days)", "valid_days", { type: "number", min: 1, max: 90, value: 7 }),
+      field("Passengers", "passengers", { type: "number", min: 1, max: 500, required: true, value: q.passengers })),
     field("Note to the customer (optional)", "quote_note", { tag: "textarea", rows: 2, maxlength: 1000 }),
     q.email ? checkbox(`Email the quote to ${q.email}`, "email_customer", true)
       : el("p", { class: "muted", text: "No email address: after saving, send the link on WhatsApp." }),
@@ -225,6 +232,7 @@ function priceForm(q) {
       included_hours: whole("included_hours"), extra_hour_rate: whole("extra_hour_rate"),
       quote_note: data.quote_note.value.trim() || null,
       valid_days: Number(data.valid_days.value), email_customer: emailing,
+      passengers: Number(data.passengers.value),
     });
     filter = "quoted";
     return emailing ? "Quote saved and emailed." : "Quote saved. Now send the link to the customer.";
@@ -249,7 +257,7 @@ function enquiryForm() {
       field("Name", "contact_name", { required: true, maxlength: 100 }),
       field("Phone", "phone", { required: true, inputmode: "tel" }),
       field("Email (optional)", "email", { type: "email" }),
-      field("Passengers", "passengers", { type: "number", min: 1, max: 500, value: 1, required: true }),
+      field("Passengers", "passengers", { type: "number", min: 1, max: 500, required: true }),
       field("Pick-up", "pickup", { required: true, maxlength: 100 }),
       field("Drop-off", "dropoff", { required: true, maxlength: 100 }),
       field("Date and time (optional)", "travel_date", { type: "datetime-local" })),

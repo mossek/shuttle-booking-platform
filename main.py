@@ -435,6 +435,7 @@ class PriceIn(BaseModel):
     quote_note: str | None = Field(default=None, max_length=1000)
     valid_days: int = Field(default=7, ge=1, le=90)
     email_customer: bool = True
+    passengers: int | None = Field(default=None, ge=1, le=500)  # to correct a wrong number
 
     @model_validator(mode="after")
     def check_full_day_terms(self):
@@ -1041,6 +1042,8 @@ def price_quote(quote_id: int, price: PriceIn, background_tasks: BackgroundTasks
                 status_code=409, detail=f"Cannot re-price a {quote.status.value} request"
             )
         quote.amount = price.amount
+        if price.passengers is not None:
+            quote.passengers = price.passengers
         quote.full_day = price.full_day
         # Km and hour limits only ever appear on a full-day hire.
         for field in ("included_km", "extra_km_rate", "included_hours", "extra_hour_rate"):
