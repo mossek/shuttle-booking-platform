@@ -76,7 +76,13 @@ function signOut() {
 }
 
 const rand = (n) => `R${n.toLocaleString("en-ZA")}`;
-const when = (iso) => (iso ? new Date(iso).toLocaleString("en-ZA", { dateStyle: "medium", timeStyle: "short" }) : "");
+// The server records when things happened in UTC: show that in South African time,
+// whatever this device's clock is set to. A trip's date and time carries no time
+// zone, so it is shown exactly as it was entered.
+const format = (iso, timeZone) =>
+  iso ? new Date(`${iso}Z`).toLocaleString("en-ZA", { dateStyle: "medium", timeStyle: "short", timeZone }) : "";
+const happened = (iso) => format(iso, "Africa/Johannesburg");
+const tripTime = (iso) => format(iso, "UTC");
 const waNumber = (phone) => phone.replace("+", "").replace(/^0/, "27");
 
 function render() {
@@ -98,18 +104,18 @@ function card(q) {
   return el("article", { class: "card" },
     el("span", { class: `badge ${q.status}`, text: LABELS[q.status] }),
     el("h2", { text: q.contact_name + (q.company_name ? `, ${q.company_name}` : "") }),
-    line(`PMM-${String(q.id).padStart(4, "0")} · ${q.full_day ? "Full-day hire" : SERVICES[q.request_type]} · ${q.source} · ${when(q.created_at + "Z")}`, "muted"),
+    line(`PMM-${String(q.id).padStart(4, "0")} · ${q.full_day ? "Full-day hire" : SERVICES[q.request_type]} · ${q.source} · ${happened(q.created_at)}`, "muted"),
     el("p", {},
       el("a", { href: `tel:${q.phone}`, text: q.phone }), " · ",
       el("a", { href: `https://wa.me/${waNumber(q.phone)}`, target: "_blank", rel: "noreferrer", text: "WhatsApp" }),
       q.email ? ` · ${q.email}` : " · no email"),
     line(`${q.pickup} to ${q.dropoff}`),
-    line([when(q.travel_date), `${q.passengers} passenger(s)`, q.return_trip ? "return" : ""].filter(Boolean).join(" · ")),
+    line([tripTime(q.travel_date), `${q.passengers} passenger(s)`, q.return_trip ? "return" : ""].filter(Boolean).join(" · ")),
     line(q.shift_details),
     line(q.notes, "muted"),
     q.amount ? line(`${rand(q.amount)}${q.valid_until && q.status === "quoted" ? ` (valid to ${q.valid_until})` : ""}`, "price") : null,
     q.full_day ? line(`${q.included_km} km and ${q.included_hours} hours included, then ${rand(q.extra_km_rate)}/km and ${rand(q.extra_hour_rate)}/hour`) : null,
-    q.responded_at ? line(`Answered ${when(q.responded_at + "Z")}`, "muted") : null,
+    q.responded_at ? line(`Answered ${happened(q.responded_at)}`, "muted") : null,
     el("div", { class: "actions" }, ...actions(q)));
 }
 
