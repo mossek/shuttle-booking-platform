@@ -31,6 +31,11 @@ Endpoints (* = operator only, needs the X-API-Key header):
 * POST /operator/quote-requests     operator logs a WhatsApp / phone / email enquiry
   POST /public/quote                customer views a quote (needs the link's token)
   POST /public/quote/respond        customer accepts or declines it
+  POST /public/quote/payment        customer picks deposit or full, and link, EFT or cash
+* POST /quote-requests/{id}/payment-link  operator adds the link a customer asked for
+* POST /quote-requests/{id}/paid    operator records money received
+* GET  /operator/payment-settings   banking details and deposit size
+* POST /operator/payment-settings   change them (you are emailed when they change)
   GET  /admin                       operator's dashboard (asks for the key)
 
 Where the data lives:
@@ -41,6 +46,7 @@ Where the data lives:
 import enum
 import json
 import logging
+import math
 import os
 import secrets
 import time
@@ -49,6 +55,7 @@ import urllib.request
 from collections import defaultdict, deque
 from datetime import UTC, date, datetime, timedelta, timezone
 from pathlib import Path
+from typing import Literal
 
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request, Security
 from fastapi.middleware.cors import CORSMiddleware
@@ -298,6 +305,34 @@ class QuoteRequest(Base):
     )
     quoted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     responded_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # How an accepted customer chose to pay, and what has actually arrived.
+    payment_option: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    payment_method: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    payment_link: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    paid_amount: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    paid_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # The exact moment the price lapses (UTC). valid_until keeps just the day.
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+    @property
+    def paid(self) -> int:
+        return self.paid_amount or 0
+
+
+class PaymentSettings(Base):
+    """One row: where EFT customers pay, and how big a deposit is. Kept in the
+    database, not in the code, so banking details never reach the repository."""
+
+    __tablename__ = "payment_settings"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    account_holder: Mapped[str] = mapped_column(String(100))
+    bank_name: Mapped[str] = mapped_column(String(50))
+    account_number: Mapped[str] = mapped_column(String(30))
+    branch_code: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    deposit_percent: Mapped[int] = mapped_column(Integer, default=50)
+    # Off until you have a payment provider: customers never see an option you cannot honour.
+    offer_links: Mapped[bool] = mapped_column(default=False, server_default=text("false"))
 
 
 # ---------------------------------------------------------------------------
@@ -415,7 +450,14 @@ class OperatorQuoteOut(QuoteRequestOut):
     valid_until: date | None
     quoted_at: datetime | None
     responded_at: datetime | None
+    payment_option: str | None
+    payment_method: str | None
+    payment_link: str | None
+    paid_amount: int | None
+    paid_at: datetime | None
     accept_link: str | None = None
+    deposit_amount: int | None = None
+    accept_by: datetime | None = None  # South African time
 
 
 class OperatorEnquiryIn(QuoteRequestFields):
@@ -433,7 +475,8 @@ class PriceIn(BaseModel):
     included_hours: int | None = Field(default=None, gt=0, le=24)
     extra_hour_rate: int | None = Field(default=None, ge=0, le=10_000)
     quote_note: str | None = Field(default=None, max_length=1000)
-    valid_days: int = Field(default=7, ge=1, le=90)
+    # Leave empty for the automatic rule in quote_window().
+    valid_days: int | None = Field(default=None, ge=1, le=90)
     email_customer: bool = True
     passengers: int | None = Field(default=None, ge=1, le=500)  # to correct a wrong number
 
@@ -462,6 +505,33 @@ class RespondIn(TokenIn):
         return self
 
 
+class BankDetails(BaseModel):
+    account_holder: str = Field(min_length=2, max_length=100)
+    bank_name: str = Field(min_length=2, max_length=50)
+    account_number: str = Field(pattern=r"^\d{6,20}$")
+    branch_code: str | None = Field(default=None, pattern=r"^\d{4,10}$")
+
+
+class PaymentSettingsIn(BankDetails):
+    deposit_percent: int = Field(default=50, ge=1, le=100)
+    offer_links: bool = False
+
+
+class ChoosePaymentIn(TokenIn):
+    option: Literal["deposit", "full"]
+    method: Literal["link", "eft", "cash"]
+
+
+class PaymentLinkIn(BaseModel):
+    # https only: this becomes a button on the customer's page.
+    url: str = Field(pattern=r"^https://\S+$", max_length=500)
+    email_customer: bool = True
+
+
+class PaidIn(BaseModel):
+    amount: int = Field(ge=0, description="Total received so far, in rands. 0 undoes a mistake.")
+
+
 class PublicQuoteOut(BaseModel):
     """What the holder of the link sees. No phone number or email address."""
 
@@ -481,8 +551,16 @@ class PublicQuoteOut(BaseModel):
     extra_hour_rate: int | None
     quote_note: str | None
     valid_until: date
+    accept_by: datetime  # South African time
     status: QuoteStatus
     expired: bool
+    methods: list[str]  # the ways of paying on offer
+    deposit_amount: int
+    payment_option: str | None
+    payment_method: str | None
+    payment_link: str | None
+    paid_amount: int
+    bank: BankDetails | None  # only once accepted, and only if they chose EFT
 
 
 # ---------------------------------------------------------------------------
@@ -696,10 +774,24 @@ def quote_out(quote: QuoteRequest) -> QuoteRequestOut:
     return QuoteRequestOut.model_validate(quote, from_attributes=True)
 
 
-def operator_out(quote: QuoteRequest) -> OperatorQuoteOut:
+def payment_settings(session: Session) -> PaymentSettings | None:
+    return session.get(PaymentSettings, 1)
+
+
+def deposit_for(amount: int, settings: PaymentSettings | None) -> int:
+    percent = settings.deposit_percent if settings else 50
+    return math.ceil(amount * percent / 100)
+
+
+def operator_out(quote: QuoteRequest, session: Session) -> OperatorQuoteOut:
     result = OperatorQuoteOut.model_validate(quote, from_attributes=True)
     if quote.public_token:
         result.accept_link = f"{QUOTE_PAGE_URL}#{quote.public_token}"
+    if quote.amount:
+        result.deposit_amount = deposit_for(quote.amount, payment_settings(session))
+    result.accept_by = accept_by(quote)
+    if result.accept_by:
+        result.valid_until = result.accept_by.date()
     return result
 
 
@@ -715,12 +807,40 @@ def sa_today() -> date:
     return datetime.now(SA_TIME).date()
 
 
+# Trip times are typed and stored as South African time; everything else is UTC.
+SA_OFFSET = SA_TIME.utcoffset(None)
+QUOTE_DAYS = 7
+
+
+def departs_at(quote: QuoteRequest) -> datetime | None:
+    return quote.travel_date - SA_OFFSET if quote.travel_date else None
+
+
+def quote_window(departs: datetime | None, now: datetime) -> timedelta:
+    """7 days to answer, or 24 hours when the trip is 7 days away or less."""
+    if departs is None or departs - now > timedelta(days=QUOTE_DAYS):
+        return timedelta(days=QUOTE_DAYS)
+    return timedelta(hours=24)
+
+
+def deadline(quote: QuoteRequest) -> datetime | None:
+    """The last moment to accept (UTC). Never after the trip itself leaves."""
+    ends = quote.expires_at
+    if ends is None and quote.valid_until:  # priced before expires_at existed
+        ends = datetime.combine(quote.valid_until + timedelta(days=1), datetime.min.time())
+        ends -= SA_OFFSET
+    departs = departs_at(quote)
+    return min(ends, departs) if ends and departs else ends
+
+
+def accept_by(quote: QuoteRequest) -> datetime | None:
+    ends = deadline(quote)
+    return ends + SA_OFFSET if ends else None
+
+
 def is_expired(quote: QuoteRequest) -> bool:
-    """Too late to accept: the quote lapsed, or the travel date has gone by."""
-    today = sa_today()
-    if quote.valid_until and quote.valid_until < today:
-        return True
-    return bool(quote.travel_date and quote.travel_date.date() < today)
+    ends = deadline(quote)
+    return bool(ends and ends <= utc_now())
 
 
 # Rate limit: at most 5 quote requests per visitor (IP address) per 10 minutes.
@@ -893,7 +1013,7 @@ def list_quote_requests(status: QuoteStatus | None = None):
         query = select(QuoteRequest).order_by(QuoteRequest.created_at)
         if status is not None:
             query = query.where(QuoteRequest.status == status)
-        return [operator_out(q) for q in session.scalars(query).all()]
+        return [operator_out(q, session) for q in session.scalars(query).all()]
 
 
 @app.get(
@@ -904,7 +1024,7 @@ def get_quote_request(quote_id: int):
         quote = session.get(QuoteRequest, quote_id)
         if quote is None:
             raise HTTPException(status_code=404, detail="Quote request not found")
-        return operator_out(quote)
+        return operator_out(quote, session)
 
 
 @app.post(
@@ -929,7 +1049,7 @@ def change_quote_status(
         if change.status in (QuoteStatus.accepted, QuoteStatus.declined):
             quote.responded_at = utc_now()
         session.flush()
-        result = operator_out(quote)
+        result = operator_out(quote, session)
     # Trip done: thank the customer and ask for a review (after the response is sent).
     if result.status == QuoteStatus.completed:
         background_tasks.add_task(send_review_request, result)
@@ -950,12 +1070,20 @@ def price_rows(quote: PublicQuoteOut) -> list[tuple[str, str]]:
             ),
         ]
     rows.append(("Note", quote.quote_note or ""))
-    rows.append(("Valid until", f"{quote.valid_until:%d %b %Y}"))
+    rows.append(("Valid until", f"{quote.accept_by:%d %b %Y at %H:%M}"))
     return rows
 
 
-def public_out(quote: QuoteRequest) -> PublicQuoteOut:
+def public_out(quote: QuoteRequest, session: Session) -> PublicQuoteOut:
+    settings = payment_settings(session)
+    show_bank = settings and quote.status == QuoteStatus.accepted and quote.payment_method == "eft"
     return PublicQuoteOut(
+        deposit_amount=deposit_for(quote.amount, settings),
+        payment_option=quote.payment_option,
+        payment_method=quote.payment_method,
+        payment_link=quote.payment_link if quote.payment_method == "link" else None,
+        paid_amount=quote.paid,
+        bank=BankDetails.model_validate(settings, from_attributes=True) if show_bank else None,
         reference=reference_number(quote.id),
         first_name=(quote.contact_name.split() or ["there"])[0],
         service="a full-day hire" if quote.full_day else SERVICE_LABELS[quote.request_type],
@@ -971,7 +1099,9 @@ def public_out(quote: QuoteRequest) -> PublicQuoteOut:
         included_hours=quote.included_hours,
         extra_hour_rate=quote.extra_hour_rate,
         quote_note=quote.quote_note,
-        valid_until=quote.valid_until,
+        valid_until=accept_by(quote).date(),
+        accept_by=accept_by(quote),
+        methods=methods_on_offer(settings),
         status=quote.status,
         expired=quote.status == QuoteStatus.quoted and is_expired(quote),
     )
@@ -1022,7 +1152,7 @@ def log_enquiry(enquiry: OperatorEnquiryIn):
         quote = QuoteRequest(**enquiry.model_dump(exclude={"source"}), source=enquiry.source.value)
         session.add(quote)
         session.flush()
-        return operator_out(quote)
+        return operator_out(quote, session)
 
 
 @app.post(
@@ -1041,6 +1171,12 @@ def price_quote(quote_id: int, price: PriceIn, background_tasks: BackgroundTasks
             raise HTTPException(
                 status_code=409, detail=f"Cannot re-price a {quote.status.value} request"
             )
+        now, departs = utc_now(), departs_at(quote)
+        if departs and departs <= now:
+            raise HTTPException(
+                status_code=409,
+                detail="The trip date and time on this enquiry have already passed",
+            )
         quote.amount = price.amount
         if price.passengers is not None:
             quote.passengers = price.passengers
@@ -1049,13 +1185,16 @@ def price_quote(quote_id: int, price: PriceIn, background_tasks: BackgroundTasks
         for field in ("included_km", "extra_km_rate", "included_hours", "extra_hour_rate"):
             setattr(quote, field, getattr(price, field) if price.full_day else None)
         quote.quote_note = price.quote_note or None
-        quote.valid_until = sa_today() + timedelta(days=price.valid_days)
+        chosen = timedelta(days=price.valid_days) if price.valid_days else None
+        ends = now + (chosen or quote_window(departs, now))
+        quote.expires_at = min(ends, departs) if departs else ends
+        quote.valid_until = (quote.expires_at + SA_OFFSET).date()
         quote.public_token = secrets.token_urlsafe(32)
         quote.quoted_at = utc_now()
         quote.status = QuoteStatus.quoted
         session.flush()
-        result = operator_out(quote)
-        customer_view = public_out(quote)
+        result = operator_out(quote, session)
+        customer_view = public_out(quote, session)
     if price.email_customer and result.email:
         background_tasks.add_task(send_price_email, result.email, customer_view, result.accept_link)
     return result
@@ -1073,7 +1212,7 @@ def find_by_token(session: Session, token: str, lock: bool = False) -> QuoteRequ
 @app.post("/public/quote", response_model=PublicQuoteOut)
 def view_quote(body: TokenIn):
     with Session(engine) as session:
-        return public_out(find_by_token(session, body.token))
+        return public_out(find_by_token(session, body.token), session)
 
 
 @app.post("/public/quote/respond", response_model=PublicQuoteOut)
@@ -1081,7 +1220,7 @@ def respond_to_quote(body: RespondIn, background_tasks: BackgroundTasks):
     with Session(engine) as session, session.begin():
         quote = find_by_token(session, body.token, lock=True)
         if quote.status == body.decision:  # a double tap on the button
-            return public_out(quote)
+            return public_out(quote, session)
         if quote.status != QuoteStatus.quoted:
             raise HTTPException(status_code=409, detail="This quote has already been answered")
         if is_expired(quote):
@@ -1089,10 +1228,213 @@ def respond_to_quote(body: RespondIn, background_tasks: BackgroundTasks):
         quote.status = body.decision
         quote.responded_at = utc_now()
         session.flush()
-        result = public_out(quote)
-        for_operator = operator_out(quote)
+        result = public_out(quote, session)
+        for_operator = operator_out(quote, session)
     background_tasks.add_task(send_answer_email, for_operator)
+    if body.decision == QuoteStatus.accepted and for_operator.email:
+        background_tasks.add_task(
+            email_customer_payment, for_operator.email, result, for_operator.accept_link,
+            "Choose how to pay", "Thank you for accepting. Choose a deposit or full payment, "
+            f"by {methods_text(result.methods)}, to secure your booking.",
+        )
     return result
+
+
+# --- Payment -----------------------------------------------------------------
+PAY_OPTIONS = {"deposit": "Deposit", "full": "Full amount"}
+PAY_METHODS = {"link": "Payment link", "eft": "EFT", "cash": "Cash"}
+
+
+def methods_on_offer(settings: PaymentSettings | None) -> list[str]:
+    links = bool(settings and settings.offer_links)
+    return [method for method in PAY_METHODS if method != "link" or links]
+
+
+def methods_text(methods: list[str]) -> str:
+    names = {"link": "payment link", "eft": "EFT", "cash": "cash"}
+    words = [names[method] for method in methods]
+    return f"{', '.join(words[:-1])} or {words[-1]}"
+
+
+def chosen_amount(quote: PublicQuoteOut) -> int:
+    return quote.deposit_amount if quote.payment_option == "deposit" else quote.amount
+
+
+def payment_rows(quote: PublicQuoteOut) -> list[tuple[str, str]]:
+    rows = [("Quote total", f"R{quote.amount:,}"), ("Reference", quote.reference)]
+    if quote.paid_amount:
+        rows.append(("Received", f"R{quote.paid_amount:,}"))
+        rows.append(("Balance", f"R{quote.amount - quote.paid_amount:,}"))
+    elif quote.payment_option:
+        rows.append(("To pay now", f"R{chosen_amount(quote):,}"))
+        rows.append(("Paying by", PAY_METHODS[quote.payment_method]))
+    else:
+        rows.append(("Deposit", f"R{quote.deposit_amount:,}"))
+    if quote.bank and not quote.paid_amount:
+        rows += [
+            ("Account holder", quote.bank.account_holder),
+            ("Bank", quote.bank.bank_name),
+            ("Account number", quote.bank.account_number),
+            ("Branch code", quote.bank.branch_code or ""),
+        ]
+    return rows
+
+
+def email_customer_payment(
+    email: str, quote: PublicQuoteOut, link: str, title: str, intro: str, label: str = "Open"
+) -> None:
+    if not NOTIFY_EMAIL:
+        return
+    try:
+        send_mail(
+            email,
+            f"{title} - quote {quote.reference} - {emails.COMPANY}",
+            emails.customer_payment(
+                quote.first_name, title, intro, payment_rows(quote), link, label
+            ),
+        )
+    except Exception as error:  # noqa: BLE001 - any email failure is logged, never raised
+        log.error("Could not email payment details for %s: %s", quote.reference, error)
+
+
+def email_sales(subject: str, message: str, reply_to: str | None = None) -> None:
+    if not NOTIFY_EMAIL:
+        return
+    try:
+        send_mail(NOTIFY_EMAIL, subject, emails.sales_note(subject, message), reply_to=reply_to)
+    except Exception as error:  # noqa: BLE001 - any email failure is logged, never raised
+        log.error("Could not send '%s': %s", subject, error)
+
+
+def lock_quote(session: Session, quote_id: int) -> QuoteRequest:
+    quote = session.scalar(
+        select(QuoteRequest).where(QuoteRequest.id == quote_id).with_for_update()
+    )
+    if quote is None:
+        raise HTTPException(status_code=404, detail="Quote request not found")
+    return quote
+
+
+@app.post("/public/quote/payment", response_model=PublicQuoteOut)
+def choose_payment(body: ChoosePaymentIn, background_tasks: BackgroundTasks):
+    with Session(engine) as session, session.begin():
+        quote = find_by_token(session, body.token, lock=True)
+        if quote.status != QuoteStatus.accepted:
+            raise HTTPException(status_code=409, detail="Accept the quote before paying")
+        if quote.paid:
+            raise HTTPException(status_code=409, detail="A payment has already been recorded")
+        if body.method not in methods_on_offer(payment_settings(session)):
+            raise HTTPException(status_code=409, detail="Payment links are not available yet")
+        if (quote.payment_option, quote.payment_method) == (body.option, body.method):
+            return public_out(quote, session)  # nothing changed: send no new emails
+        quote.payment_option, quote.payment_method = body.option, body.method
+        quote.payment_link = None  # an earlier link was for a different choice
+        session.flush()
+        result = public_out(quote, session)
+        mine = operator_out(quote, session)
+
+    amount = chosen_amount(result)
+    todo = " Add the payment link in your dashboard." if body.method == "link" else ""
+    background_tasks.add_task(
+        email_sales,
+        f"Quote {result.reference}: {mine.contact_name} will pay R{amount:,} by "
+        f"{PAY_METHODS[body.method]}",
+        f"{PAY_OPTIONS[body.option]} of R{amount:,} by {PAY_METHODS[body.method]}. "
+        f"Phone {mine.phone}.{todo}",
+        mine.email,
+    )
+    if mine.email and body.method == "eft" and result.bank:
+        background_tasks.add_task(
+            email_customer_payment, mine.email, result, mine.accept_link, "How to pay by EFT",
+            "Please use your quote number as the payment reference. Your booking is "
+            "confirmed once the money reaches us.",
+        )
+    return result
+
+
+@app.post(
+    "/quote-requests/{quote_id}/payment-link",
+    response_model=OperatorQuoteOut,
+    dependencies=OPERATOR_ONLY,
+)
+def add_payment_link(quote_id: int, body: PaymentLinkIn, background_tasks: BackgroundTasks):
+    with Session(engine) as session, session.begin():
+        quote = lock_quote(session, quote_id)
+        if quote.status != QuoteStatus.accepted or quote.payment_method != "link":
+            raise HTTPException(status_code=409, detail="This customer did not ask for a link")
+        quote.payment_link = body.url
+        session.flush()
+        result = operator_out(quote, session)
+        view = public_out(quote, session)
+    if body.email_customer and result.email:
+        background_tasks.add_task(
+            email_customer_payment, result.email, view, body.url, "Your payment link",
+            "Use the button below to pay. Your booking is confirmed once the money reaches us.",
+            f"Pay R{chosen_amount(view):,}",
+        )
+    return result
+
+
+@app.post(
+    "/quote-requests/{quote_id}/paid",
+    response_model=OperatorQuoteOut,
+    dependencies=OPERATOR_ONLY,
+)
+def record_payment(quote_id: int, body: PaidIn, background_tasks: BackgroundTasks):
+    with Session(engine) as session, session.begin():
+        quote = lock_quote(session, quote_id)
+        if quote.status not in (QuoteStatus.accepted, QuoteStatus.completed) or not quote.amount:
+            raise HTTPException(status_code=409, detail="Only an accepted quote can be paid")
+        if body.amount > quote.amount:
+            raise HTTPException(status_code=422, detail="That is more than the quote total")
+        if body.amount == quote.paid:
+            return operator_out(quote, session)
+        received_more = body.amount > quote.paid
+        quote.paid_amount = body.amount
+        quote.paid_at = utc_now() if body.amount else None
+        session.flush()
+        result = operator_out(quote, session)
+        view = public_out(quote, session)
+    if received_more and result.email and result.status == QuoteStatus.accepted:
+        balance = view.amount - view.paid_amount
+        intro = "We have received your payment and your booking is confirmed."
+        if balance:
+            intro += f" The balance of R{balance:,} is payable on the day of transport."
+        background_tasks.add_task(
+            email_customer_payment, result.email, view, result.accept_link,
+            "Booking confirmed", intro,
+        )
+    return result
+
+
+@app.get(
+    "/operator/payment-settings",
+    response_model=PaymentSettingsIn | None,
+    dependencies=OPERATOR_ONLY,
+)
+def get_payment_settings():
+    with Session(engine) as session:
+        settings = payment_settings(session)
+        return settings and PaymentSettingsIn.model_validate(settings, from_attributes=True)
+
+
+@app.post(
+    "/operator/payment-settings", response_model=PaymentSettingsIn, dependencies=OPERATOR_ONLY
+)
+def save_payment_settings(body: PaymentSettingsIn, background_tasks: BackgroundTasks):
+    with Session(engine) as session, session.begin():
+        settings = payment_settings(session) or PaymentSettings(id=1)
+        for name, value in body.model_dump().items():
+            setattr(settings, name, value)
+        session.add(settings)
+    # Customers pay into this account, so you hear about every change to it.
+    background_tasks.add_task(
+        email_sales,
+        "Banking details on your quote page were changed",
+        f"EFT customers now see {body.bank_name}, account ending {body.account_number[-4:]}, "
+        f"with a {body.deposit_percent}% deposit. If this was not you, change your operator key.",
+    )
+    return body
 
 
 # --- Operator dashboard ------------------------------------------------------

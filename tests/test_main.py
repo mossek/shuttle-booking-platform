@@ -606,8 +606,8 @@ def test_new_price_kills_the_old_link(client, public):
 
 def test_expired_quote_cannot_be_accepted(client, public, monkeypatch):
     _, token = priced(client)
-    later = main.sa_today() + main.timedelta(days=8)
-    monkeypatch.setattr(main, "sa_today", lambda: later)
+    later = main.utc_now() + main.timedelta(days=8)
+    monkeypatch.setattr(main, "utc_now", lambda: later)
     assert public.post("/public/quote", json={"token": token}).json()["expired"] is True
     response = public.post("/public/quote/respond", json={"token": token, "decision": "accepted"})
     assert response.status_code == 409
@@ -627,7 +627,9 @@ def test_emails_go_to_the_customer_and_back_to_you(client, public, monkeypatch):
         (to, subject, html)))
     _, token = priced(client, **FULL_DAY_PRICE)
     public.post("/public/quote/respond", json={"token": token, "decision": "accepted"})
-    assert [to for to, _, _ in sent] == ["naledi@example.com", "sales@example.com"]
+    assert [to for to, _, _ in sent] == [
+        "naledi@example.com", "sales@example.com", "naledi@example.com"]
+    assert "Choose how to pay" in sent[2][1]
     assert token in sent[0][2] and "per km over 150 km" in sent[0][2]
     assert "ACCEPTED" in sent[1][1]
 
@@ -648,3 +650,194 @@ def test_pricing_can_correct_the_passenger_number(client, public):
     assert public.post("/public/quote", json={"token": token}).json()["passengers"] == 5
     kept = client.post(f"/quote-requests/{quote['id']}/quote", json={"amount": 1600}).json()
     assert kept["passengers"] == 5
+
+
+# --- Payment ----------------------------------------------------------------
+
+BANK = {"account_holder": "Test Holder", "bank_name": "Test Bank", "account_number": "1234567890"}
+
+
+def accepted(client, public, **price):
+    quote, token = priced(client, **(price or {"amount": 6501}))
+    public.post("/public/quote/respond", json={"token": token, "decision": "accepted"})
+    return quote, token
+
+
+def choose(public, token, option="deposit", method="eft"):
+    body = {"token": token, "option": option, "method": method}
+    return public.post("/public/quote/payment", json=body)
+
+
+def test_payment_settings_need_the_operator_key(public):
+    assert public.get("/operator/payment-settings").status_code == 401
+    assert public.post("/operator/payment-settings", json=BANK).status_code == 401
+    assert public.post("/quote-requests/1/paid", json={"amount": 1}).status_code == 401
+    link = {"url": "https://pay.example.com/x"}
+    assert public.post("/quote-requests/1/payment-link", json=link).status_code == 401
+
+
+def test_bank_details_show_only_after_accepting_and_choosing_eft(client, public):
+    client.post("/operator/payment-settings", json=BANK)
+    _, token = priced(client, amount=6501)
+    assert public.post("/public/quote", json={"token": token}).json()["bank"] is None
+    assert choose(public, token).status_code == 409  # not accepted yet
+    public.post("/public/quote/respond", json={"token": token, "decision": "accepted"})
+    seen = public.post("/public/quote", json={"token": token}).json()
+    assert seen["bank"] is None and seen["deposit_amount"] == 3251  # rounded up
+    assert choose(public, token).json()["bank"]["account_number"] == "1234567890"
+    assert choose(public, token, method="cash").json()["bank"] is None
+
+
+def offer_links(client):
+    client.post("/operator/payment-settings", json={**BANK, "offer_links": True})
+
+
+def test_no_payment_link_option_until_you_turn_it_on(client, public):
+    _, token = accepted(client, public)
+    assert public.post("/public/quote", json={"token": token}).json()["methods"] == ["eft", "cash"]
+    assert choose(public, token, method="link").status_code == 409
+    offer_links(client)
+    assert choose(public, token, method="link").status_code == 200
+
+
+@pytest.mark.parametrize("option", ["deposit", "full"])
+@pytest.mark.parametrize("method", ["link", "eft", "cash"])
+def test_every_choice_is_recorded(client, public, option, method):
+    offer_links(client)
+    quote, token = accepted(client, public)
+    assert choose(public, token, option, method).status_code == 200
+    mine = client.get(f"/quote-requests/{quote['id']}").json()
+    assert (mine["payment_option"], mine["payment_method"]) == (option, method)
+
+
+def test_deposit_size_is_yours_to_set(client, public):
+    client.post("/operator/payment-settings", json={**BANK, "deposit_percent": 30})
+    _, token = accepted(client, public, amount=1000)
+    assert choose(public, token).json()["deposit_amount"] == 300
+
+
+def test_payment_link_reaches_the_customer_and_dies_if_they_change(client, public):
+    offer_links(client)
+    quote, token = accepted(client, public)
+    url = f"/quote-requests/{quote['id']}/payment-link"
+    link = {"url": "https://pay.example.com/abc"}
+    assert client.post(url, json=link).status_code == 409  # they have not asked for one
+    choose(public, token, method="link")
+    assert client.post(url, json={"url": "javascript:alert(1)"}).status_code == 422
+    client.post(url, json=link)
+    assert public.post("/public/quote", json={"token": token}).json()["payment_link"] == link["url"]
+    assert choose(public, token, option="full", method="link").json()["payment_link"] is None
+
+
+def test_recorded_money_shows_and_locks_the_choice(client, public):
+    quote, token = accepted(client, public, amount=1000)
+    choose(public, token)
+    url = f"/quote-requests/{quote['id']}/paid"
+    assert client.post(url, json={"amount": 1001}).status_code == 422
+    assert client.post(url, json={"amount": 500}).json()["paid_amount"] == 500
+    assert public.post("/public/quote", json={"token": token}).json()["paid_amount"] == 500
+    assert choose(public, token, option="full").status_code == 409
+
+
+def test_a_mistaken_payment_can_be_undone_without_emailing(client, public, monkeypatch):
+    quote, token = accepted(client, public, amount=1000)
+    url = f"/quote-requests/{quote['id']}/paid"
+    client.post(url, json={"amount": 1000})
+    sent = []
+    monkeypatch.setattr(main, "NOTIFY_EMAIL", "sales@example.com")
+    monkeypatch.setattr(main, "send_mail", lambda *args, **kwargs: sent.append(args))
+    undone = client.post(url, json={"amount": 0}).json()
+    assert undone["paid_amount"] == 0 and undone["paid_at"] is None and sent == []
+    assert choose(public, token).status_code == 200  # they can choose again
+
+
+def test_payment_cannot_be_recorded_before_acceptance(client):
+    quote, _ = priced(client, amount=1000)
+    response = client.post(f"/quote-requests/{quote['id']}/paid", json={"amount": 500})
+    assert response.status_code == 409
+
+
+def test_payment_emails(client, public, monkeypatch):
+    sent = []
+    monkeypatch.setattr(main, "NOTIFY_EMAIL", "sales@example.com")
+    monkeypatch.setattr(main, "send_mail", lambda to, subject, html, reply_to=None: sent.append(
+        (to, subject, html)))
+    client.post("/operator/payment-settings", json=BANK)
+    quote, token = accepted(client, public, amount=1000)
+    sent.clear()
+    choose(public, token)
+    choose(public, token)  # the same choice again sends nothing new
+    assert [to for to, _, _ in sent] == ["sales@example.com", "naledi@example.com"]
+    assert "R500 by EFT" in sent[0][1] and "1234567890" in sent[1][2]
+    sent.clear()
+    client.post(f"/quote-requests/{quote['id']}/paid", json={"amount": 500})
+    assert sent[0][0] == "naledi@example.com" and "balance of R500" in sent[0][2]
+
+
+def test_changing_bank_details_alerts_you(client, monkeypatch):
+    sent = []
+    monkeypatch.setattr(main, "NOTIFY_EMAIL", "sales@example.com")
+    monkeypatch.setattr(main, "send_mail", lambda to, subject, html, reply_to=None: sent.append(
+        (to, subject, html)))
+    client.post("/operator/payment-settings", json=BANK)
+    assert sent[0][0] == "sales@example.com" and "7890" in sent[0][2]
+    assert "1234567890" not in sent[0][2]
+
+
+# --- How long a quote stays open --------------------------------------------
+
+
+def quote_for_trip_in(client, monkeypatch, ahead, **price):
+    """Prices a trip that leaves `ahead` of a fixed moment (10:00 in South Africa)."""
+    now = main.datetime(2030, 1, 1, 8, 0)
+    monkeypatch.setattr(main, "utc_now", lambda: now)
+    leaves = now + main.SA_OFFSET + ahead
+    enquiry = {**ENQUIRY, "travel_date": leaves.isoformat()}
+    enquiry_id = client.post("/operator/quote-requests", json=enquiry).json()["id"]
+    body = {"amount": 1000, **price}
+    return client.post(f"/quote-requests/{enquiry_id}/quote", json=body)
+
+
+@pytest.mark.parametrize(
+    "days_ahead, accept_by",
+    [
+        (30, "2030-01-08T10:00:00"),  # far off: 7 days
+        (8, "2030-01-08T10:00:00"),
+        (7, "2030-01-02T10:00:00"),  # close: 24 hours
+        (2, "2030-01-02T10:00:00"),
+        (0.25, "2030-01-01T16:00:00"),  # leaves in 6 hours: closes when it leaves
+    ],
+)
+def test_time_to_accept_depends_on_how_soon_the_trip_is(client, monkeypatch, days_ahead, accept_by):
+    quote = quote_for_trip_in(client, monkeypatch, main.timedelta(days=days_ahead)).json()
+    assert quote["accept_by"] == accept_by
+    assert quote["valid_until"] == accept_by[:10]
+
+
+def test_a_longer_validity_still_stops_at_the_trip(client, monkeypatch):
+    two_days = main.timedelta(days=2)
+    quote = quote_for_trip_in(client, monkeypatch, two_days, valid_days=30).json()
+    assert quote["accept_by"] == "2030-01-03T10:00:00"
+
+
+def test_a_trip_that_has_left_cannot_be_priced(client, monkeypatch):
+    assert quote_for_trip_in(client, monkeypatch, main.timedelta(hours=-1)).status_code == 409
+
+
+def test_the_24_hours_run_out(client, public, monkeypatch):
+    quote = quote_for_trip_in(client, monkeypatch, main.timedelta(days=3)).json()
+    token = quote["accept_link"].split("#")[1]
+    later = main.datetime(2030, 1, 2, 8, 1)  # 24 hours and a minute on
+    monkeypatch.setattr(main, "utc_now", lambda: later)
+    body = {"token": token, "decision": "accepted"}
+    assert public.post("/public/quote/respond", json=body).status_code == 409
+
+
+def test_old_quotes_no_longer_outlive_their_trip(client, monkeypatch):
+    """Priced before this rule, with a date after the trip."""
+    quote = quote_for_trip_in(client, monkeypatch, main.timedelta(days=2)).json()
+    with main.Session(main.engine) as session, session.begin():
+        row = session.get(main.QuoteRequest, quote["id"])
+        row.expires_at, row.valid_until = None, main.date(2030, 1, 8)
+    seen = client.get(f"/quote-requests/{quote['id']}").json()
+    assert seen["accept_by"] == "2030-01-03T10:00:00" and seen["valid_until"] == "2030-01-03"
