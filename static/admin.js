@@ -105,6 +105,20 @@ function render() {
   $("list").replaceChildren(...(shown.length ? shown.map(card) : [el("p", { class: "muted", text: "Nothing here." })]));
 }
 
+const METHODS = { link: "payment link", eft: "EFT", cash: "cash" };
+const chosen = (q) => (q.payment_option === "deposit" ? q.deposit_amount : q.amount);
+
+function paymentLine(q) {
+  const paid = q.paid_amount || 0;
+  if (q.status === "declined" && paid) return `Cancelled with ${rand(paid)} already received`;
+  if (!["accepted", "completed"].includes(q.status) || !q.amount) return "";
+  if (paid >= q.amount) return `Paid in full (${rand(paid)})`;
+  if (paid) return `Received ${rand(paid)}, balance ${rand(q.amount - paid)}`;
+  if (!q.payment_method) return "Not paid. No payment choice yet.";
+  const link = q.payment_method === "link" && !q.payment_link ? " (add the link)" : "";
+  return `Not paid. Chose ${rand(chosen(q))} ${q.payment_option === "deposit" ? "deposit" : "in full"} by ${METHODS[q.payment_method]}${link}`;
+}
+
 function card(q) {
   const line = (text, cls) => (text ? el("p", { text, class: cls }) : null);
   return el("article", { class: "card" },
@@ -119,8 +133,9 @@ function card(q) {
     line([tripTime(q.travel_date), `${q.passengers} passenger(s)`, q.return_trip ? "return" : ""].filter(Boolean).join(" · ")),
     line(q.shift_details),
     line(q.notes, "muted"),
-    q.amount ? line(`${rand(q.amount)}${q.valid_until && q.status === "quoted" ? ` (valid to ${q.valid_until})` : ""}`, "price") : null,
+    q.amount ? line(`${rand(q.amount)}${q.accept_by && q.status === "quoted" ? ` (${new Date(`${q.accept_by}Z`) <= new Date(Date.now() + 7200000) ? "expired" : "valid to"} ${tripTime(q.accept_by)})` : ""}`, "price") : null,
     q.full_day ? line(`${q.included_km} km and ${q.included_hours} hours included, then ${rand(q.extra_km_rate)}/km and ${rand(q.extra_hour_rate)}/hour`) : null,
+    line(paymentLine(q), "price"),
     q.responded_at ? line(`Answered ${happened(q.responded_at)}`, "muted") : null,
     el("div", { class: "actions" }, ...actions(q)));
 }
@@ -148,13 +163,97 @@ function actions(q) {
   }
   if (q.status === "accepted") {
     return [
+      ...paymentButtons(q),
       move("completed", "Mark completed", q.email
         ? `Mark completed? This emails ${q.email} asking for a Google review.`
         : "Mark this trip completed?"),
       move("declined", "Cancel booking"),
     ];
   }
+  if (q.status === "completed") return paymentButtons(q);
   return [];
+}
+
+function paymentButtons(q) {
+  const paid = q.paid_amount || 0;
+  if (!q.amount) return [];
+  const button = (text, onclick, cls) => el("button", { type: "button", text, class: cls, onclick });
+  const received = (total, text) => button(text, async () => {
+    const note = q.email && q.status === "accepted" ? ` This emails ${q.email} a confirmation.` : "";
+    if (!confirm(`Record that ${rand(total)} has arrived from ${q.contact_name}?${note}`)) return;
+    try {
+      await api(`/quote-requests/${q.id}/paid`, { amount: total });
+      await load();
+    } catch (error) { say(error.message, true); }
+  });
+  const buttons = [];
+  const undo = button("Undo payment record", async () => {
+    if (!confirm(`Remove the ${rand(paid)} recorded for ${q.contact_name}? No email is sent.`)) return;
+    try {
+      await api(`/quote-requests/${q.id}/paid`, { amount: 0 });
+      await load();
+    } catch (error) { say(error.message, true); }
+  });
+  if (paid >= q.amount) return [undo];
+  if (!paid && q.status === "accepted" && q.payment_method === "link") {
+    buttons.push(button(q.payment_link ? "Change payment link" : "Add payment link", () => linkForm(q), "primary"));
+    if (q.payment_link) {
+      buttons.push(whatsappButton(q, "Send payment link on WhatsApp",
+        `here is your link to pay ${rand(chosen(q))}: ${q.payment_link}`));
+    }
+  }
+  if (!paid && q.status === "accepted" && !q.payment_method && q.accept_link) {
+    buttons.push(whatsappButton(q, "Ask to pay on WhatsApp",
+      `thank you for accepting. Choose how to pay here: ${q.accept_link}`));
+  }
+  if (!paid && q.deposit_amount < q.amount) buttons.push(received(q.deposit_amount, "Deposit received"));
+  buttons.push(received(q.amount, "Paid in full"));
+  if (paid) buttons.push(undo);
+  return buttons;
+}
+
+function whatsappButton(q, label, message) {
+  return el("a", { class: "button", target: "_blank", rel: "noreferrer", text: label,
+    href: `https://wa.me/${waNumber(q.phone)}?text=${encodeURIComponent(`Hi ${q.contact_name.split(" ")[0]}, ${message}`)}` });
+}
+
+function linkForm(q) {
+  showForm(`Payment link for ${q.contact_name}: ${rand(chosen(q))}`, [
+    el("p", { class: "muted", text: "Create a link for this exact amount with your payment provider, then paste it here." }),
+    field("Payment link (https://...)", "url", { type: "url", required: true, maxlength: 500, value: q.payment_link }),
+    q.email ? checkbox(`Email it to ${q.email}`, "email_customer", true)
+      : el("p", { class: "muted", text: "No email address: after saving, send it on WhatsApp." }),
+  ], "Save link", async (f) => {
+    const emailing = Boolean(q.email && f.elements.email_customer.checked);
+    await api(`/quote-requests/${q.id}/payment-link`, { url: f.elements.url.value.trim(), email_customer: emailing });
+    return emailing ? "Link saved and emailed." : "Link saved.";
+  });
+}
+
+async function bankForm() {
+  let now;
+  try { now = (await api("/operator/payment-settings")) || {}; }
+  catch (error) { say(error.message, true); return; }
+  showForm("Payment details", [
+    el("p", { class: "muted", text: "Customers who accept and choose EFT see these. Check the account number carefully." }),
+    el("div", { class: "grid" },
+      field("Account holder", "account_holder", { required: true, value: now.account_holder }),
+      field("Bank", "bank_name", { required: true, value: now.bank_name }),
+      field("Account number", "account_number", { required: true, inputmode: "numeric", value: now.account_number }),
+      field("Branch code (optional)", "branch_code", { inputmode: "numeric", value: now.branch_code }),
+      field("Deposit (%)", "deposit_percent", { type: "number", min: 1, max: 100, required: true, value: now.deposit_percent ?? 50 })),
+    checkbox("Offer \"Payment link\" to customers (only once you have a payment provider)", "offer_links", now.offer_links),
+  ], "Save details", async (f) => {
+    const data = f.elements;
+    await api("/operator/payment-settings", {
+      account_holder: data.account_holder.value.trim(), bank_name: data.bank_name.value.trim(),
+      account_number: data.account_number.value.replace(/\s/g, ""),
+      branch_code: data.branch_code.value.replace(/\s/g, "") || null,
+      deposit_percent: Number(data.deposit_percent.value),
+      offer_links: data.offer_links.checked,
+    });
+    return "Payment details saved.";
+  });
 }
 
 function linkButtons(q) {
@@ -216,8 +315,8 @@ function priceForm(q) {
     fullDay, terms,
     el("div", { class: "grid" },
       field("Price (R)", "amount", { type: "number", min: 1, step: 1, required: true, value: q.amount }),
-      field("Valid for (days)", "valid_days", { type: "number", min: 1, max: 90, value: 7 }),
       field("Passengers", "passengers", { type: "number", min: 1, max: 500, required: true, value: q.passengers })),
+    el("p", { class: "muted", text: "The customer has 7 days to accept, or 24 hours if the trip is 7 days away or less. Never past the trip time." }),
     field("Note to the customer (optional)", "quote_note", { tag: "textarea", rows: 2, maxlength: 1000 }),
     q.email ? checkbox(`Email the quote to ${q.email}`, "email_customer", true)
       : el("p", { class: "muted", text: "No email address: after saving, send the link on WhatsApp." }),
@@ -231,7 +330,7 @@ function priceForm(q) {
       included_km: whole("included_km"), extra_km_rate: whole("extra_km_rate"),
       included_hours: whole("included_hours"), extra_hour_rate: whole("extra_hour_rate"),
       quote_note: data.quote_note.value.trim() || null,
-      valid_days: Number(data.valid_days.value), email_customer: emailing,
+      email_customer: emailing,
       passengers: Number(data.passengers.value),
     });
     filter = "quoted";
@@ -286,5 +385,6 @@ $("login").addEventListener("submit", (event) => {
 });
 $("refresh").addEventListener("click", load);
 $("add").addEventListener("click", enquiryForm);
+$("bank").addEventListener("click", bankForm);
 $("signout").addEventListener("click", () => { signOut(); say(""); });
 if (sessionStorage.getItem("key")) load();

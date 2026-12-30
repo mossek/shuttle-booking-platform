@@ -238,3 +238,30 @@ def sales_answer(
     <p style="margin:0 0 24px">{button("Call " + phone, "tel:" + phone)}</p>
     """
     return layout(f"{contact_name} {decision} quote {reference}", content, signature=False)
+
+
+def customer_payment(
+    first_name: str,
+    title: str,
+    intro: str,
+    rows: list[tuple[str, str]],
+    link: str,
+    label: str,
+) -> str:
+    content = f"""
+    <h1 style="margin:0 0 6px;font-size:22px;color:{DARK}">{escape(title)}</h1>
+    <p style="margin:0 0 12px">Hi {escape(first_name)},</p>
+    <p style="margin:0 0 12px">{escape(intro)}</p>
+    {details_table(rows)}
+    <p style="margin:0 0 24px">{button(label, link)}</p>
+    <p style="margin:0">Questions? Simply reply to this email or message us on WhatsApp.</p>
+    """
+    return layout(intro, content)
+
+
+def sales_note(title: str, message: str) -> str:
+    content = f"""
+    <h1 style="margin:0 0 6px;font-size:20px;color:{DARK}">{escape(title)}</h1>
+    <p style="margin:0 0 24px">{escape(message)}</p>
+    """
+    return layout(title, content, signature=False)
