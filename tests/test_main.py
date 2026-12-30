@@ -637,3 +637,14 @@ def test_dashboard_page_is_served_without_data(public):
     assert page.status_code == 200 and page.headers["cache-control"] == "no-store"
     assert public.get("/admin/admin.js").status_code == 200
     assert public.get("/admin/admin.css").status_code == 200
+
+
+def test_pricing_can_correct_the_passenger_number(client, public):
+    quote, _ = priced(client)
+    fixed = client.post(
+        f"/quote-requests/{quote['id']}/quote", json={"amount": 1550, "passengers": 5}
+    ).json()
+    token = fixed["accept_link"].split("#")[1]
+    assert public.post("/public/quote", json={"token": token}).json()["passengers"] == 5
+    kept = client.post(f"/quote-requests/{quote['id']}/quote", json={"amount": 1600}).json()
+    assert kept["passengers"] == 5
